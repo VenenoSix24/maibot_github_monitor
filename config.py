@@ -124,12 +124,12 @@ class NotifySection(PluginConfigBase):
 
     stream_ids: list[str] = Field(
         default_factory=list,
-        description="通过 WebUI 选择接收定时推送的聊天流（若直接填纯数字群号也会自动解析）",
-        json_schema_extra={"label": "推送聊天流", "x-widget": "chat-stream"},
+        description="可选：通过 WebUI 下拉选择聊天流（与下方「推送 QQ 群号」二选一即可，两者均支持填多个并自动合并去重）",
+        json_schema_extra={"label": "推送聊天流（可选）", "x-widget": "chat-stream"},
     )
     qq_group_ids: list[str] = Field(
         default_factory=list,
-        description="直接填写接收定时推送的 QQ 群号列表（例如 123456789）",
+        description="推荐：直接填写接收定时推送的 QQ 群号，支持填多个（换行或逗号分隔，例如 123456789）",
         json_schema_extra={"label": "推送 QQ 群号", "placeholder": "123456789"},
     )
     message_send_interval_seconds: float = Field(

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 from maibot_sdk import CONFIG_RELOAD_SCOPE_SELF, Command, MaiBotPlugin
@@ -34,6 +35,7 @@ try:
     )
     from .github_client import (
         CommitInfo,
+        GitHubRateLimitError,
         ReleaseInfo,
         fetch_latest_release_sync as _fetch_latest_release_sync,
         fetch_recent_commits_sync as _fetch_recent_commits_sync,
@@ -70,6 +72,7 @@ except ImportError:  # pragma: no cover
     )
     from github_client import (
         CommitInfo,
+        GitHubRateLimitError,
         ReleaseInfo,
         fetch_latest_release_sync as _fetch_latest_release_sync,
         fetch_recent_commits_sync as _fetch_recent_commits_sync,
@@ -121,6 +124,10 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         self._check_lock = asyncio.Lock()
         self._uploader = SnowLumaUploader(self)
         self._commands = GitHubCommandHandler(self)
+        self._last_poll_at: float | None = None
+        self._last_poll_duration_ms: int | None = None
+        self._last_poll_error: str = ""
+        self._rate_limit_reset_ts: int | None = None
 
     # -- 生命周期与配置热更新 -------------------------------------------------
 
@@ -352,10 +359,18 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         await asyncio.sleep(max(1, initial_delay))
         while True:
             try:
-                await self.check_all_repos()
+                now = time.time()
+                if self._rate_limit_reset_ts and now < self._rate_limit_reset_ts:
+                    self.ctx.logger.warning(
+                        "GitHub API 配额处于冷却期，跳过本轮自动检查（重置时间: %s）",
+                        format_unix_time(self._rate_limit_reset_ts),
+                    )
+                else:
+                    await self.check_all_repos()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # pragma: no cover
+                self._last_poll_error = str(exc)
                 self.ctx.logger.error("轮询 GitHub 更新异常: %s", exc, exc_info=True)
             await asyncio.sleep(max(60, self.config.github.check_interval_seconds))
 
@@ -377,6 +392,7 @@ class GitHubMonitorPlugin(MaiBotPlugin):
     ) -> dict[str, list[Any]]:
         """并发采集更新，按实际时间与同仓库因果顺序（Commit -> Pre-release -> Release）排序并逐条落盘发送。"""
         async with self._check_lock:
+            poll_started = time.monotonic()
             specs = target_specs if target_specs is not None else self._configured_repos()
             pushed_releases: list[ReleaseInfo] = []
             pushed_prereleases: list[ReleaseInfo] = []
@@ -410,6 +426,8 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                     branches.append(branch)
 
             semaphore = asyncio.Semaphore(POLL_CONCURRENCY_LIMIT)
+            rate_limited = asyncio.Event()
+            rate_limit_note: list[str] = []
             silent_updates: list[tuple[str, dict[str, str]]] = []
             # 待推送事件项: (ts, type_order, seq, repo, kind, payload, state_key, state_updates)
             pending_events: list[tuple[float, int, int, str, str, Any, str, dict[str, str]]] = []
@@ -419,68 +437,81 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                 list[tuple[float, int, str, str, Any, str, dict[str, str]]],
             ]:
                 async with semaphore:
+                    if rate_limited.is_set():
+                        return [], []
                     local_silent: list[tuple[str, dict[str, str]]] = []
                     local_events: list[tuple[float, int, str, str, Any, str, dict[str, str]]] = []
                     has_new_release = False
 
-                    # 先查 Release / Pre-release，再查 Commit，避免“先 304 后发版”造成的跨轮倒序
-                    if self.config.github.monitor_prereleases:
-                        snap = dict(self._state.get(repo, {}))
-                        changed, pre = await self._detect_repo_release(repo, snap, only_prerelease=True)
-                        if changed:
-                            delta = {
-                                k: snap[k]
-                                for k in ("prerelease_tag", "prerelease_fp", "prerelease_etag")
-                                if k in snap
-                            }
-                            if pre is not None:
-                                has_new_release = True
-                                ts = parse_iso_timestamp(pre.latest_activity_iso())
-                                local_events.append((ts, 1, repo, "prerelease", pre, repo, delta))
-                            else:
-                                local_silent.append((repo, delta))
-
-                    if self.config.github.monitor_releases:
-                        snap = dict(self._state.get(repo, {}))
-                        changed, rel = await self._detect_repo_release(repo, snap, only_prerelease=False)
-                        if changed:
-                            delta = {
-                                k: snap[k]
-                                for k in ("release_tag", "release_fp", "release_etag")
-                                if k in snap
-                            }
-                            if rel is not None:
-                                has_new_release = True
-                                ts = parse_iso_timestamp(rel.latest_activity_iso())
-                                local_events.append((ts, 2, repo, "release", rel, repo, delta))
-                            else:
-                                local_silent.append((repo, delta))
-
-                    if self.config.github.monitor_commits:
-                        for branch in branches:
-                            state_key = f"{repo}@{branch}" if branch else repo
-                            snap = dict(self._state.get(state_key, {}))
-                            changed, new_commits = await self._detect_repo_commits(
-                                repo,
-                                branch,
-                                snap,
-                                ignore_etag=has_new_release,
-                            )
+                    try:
+                        # 先查 Release / Pre-release，再查 Commit，避免“先 304 后发版”造成的跨轮倒序
+                        if self.config.github.monitor_prereleases and not rate_limited.is_set():
+                            snap = dict(self._state.get(repo, {}))
+                            changed, pre = await self._detect_repo_release(repo, snap, only_prerelease=True)
                             if changed:
                                 delta = {
                                     k: snap[k]
-                                    for k in ("commit_sha", "commit_etag")
+                                    for k in ("prerelease_tag", "prerelease_fp", "prerelease_etag")
                                     if k in snap
                                 }
-                                if new_commits:
-                                    # 用批内最早提交的 committer 时间排序，避免后续新提交把本批拖到 Release 之后
-                                    earliest = new_commits[-1]
-                                    ts = parse_iso_timestamp(earliest.committed_date or earliest.date)
-                                    local_events.append(
-                                        (ts, 0, repo, "commit", (repo, branch, new_commits), state_key, delta)
-                                    )
+                                if pre is not None:
+                                    has_new_release = True
+                                    ts = parse_iso_timestamp(pre.latest_activity_iso())
+                                    local_events.append((ts, 1, repo, "prerelease", pre, repo, delta))
                                 else:
-                                    local_silent.append((state_key, delta))
+                                    local_silent.append((repo, delta))
+
+                        if self.config.github.monitor_releases and not rate_limited.is_set():
+                            snap = dict(self._state.get(repo, {}))
+                            changed, rel = await self._detect_repo_release(repo, snap, only_prerelease=False)
+                            if changed:
+                                delta = {
+                                    k: snap[k]
+                                    for k in ("release_tag", "release_fp", "release_etag")
+                                    if k in snap
+                                }
+                                if rel is not None:
+                                    has_new_release = True
+                                    ts = parse_iso_timestamp(rel.latest_activity_iso())
+                                    local_events.append((ts, 2, repo, "release", rel, repo, delta))
+                                else:
+                                    local_silent.append((repo, delta))
+
+                        if self.config.github.monitor_commits and not rate_limited.is_set():
+                            for branch in branches:
+                                if rate_limited.is_set():
+                                    break
+                                state_key = f"{repo}@{branch}" if branch else repo
+                                snap = dict(self._state.get(state_key, {}))
+                                changed, new_commits = await self._detect_repo_commits(
+                                    repo,
+                                    branch,
+                                    snap,
+                                    ignore_etag=has_new_release,
+                                )
+                                if changed:
+                                    delta = {
+                                        k: snap[k]
+                                        for k in ("commit_sha", "commit_etag")
+                                        if k in snap
+                                    }
+                                    if new_commits:
+                                        # 用批内最早提交的 committer 时间排序，避免后续新提交把本批拖到 Release 之后
+                                        earliest = new_commits[-1]
+                                        ts = parse_iso_timestamp(earliest.committed_date or earliest.date)
+                                        local_events.append(
+                                            (ts, 0, repo, "commit", (repo, branch, new_commits), state_key, delta)
+                                        )
+                                    else:
+                                        local_silent.append((state_key, delta))
+                    except GitHubRateLimitError as exc:
+                        if not rate_limited.is_set():
+                            rate_limited.set()
+                            self._rate_limit_reset_ts = exc.reset_ts
+                            reset_text = format_unix_time(exc.reset_ts)
+                            msg = f"{exc}" + (f"（重置：{reset_text}）" if reset_text else "")
+                            rate_limit_note.append(msg)
+                            self.ctx.logger.warning("%s，已跳过本轮其余仓库检查", msg)
 
                     return local_silent, local_events
 
@@ -553,6 +584,15 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                     await self._uploader.auto_upload_release_assets(rel)
                     pushed_releases.append(rel)
 
+            self._last_poll_at = time.time()
+            self._last_poll_duration_ms = int((time.monotonic() - poll_started) * 1000)
+            if rate_limit_note:
+                self._last_poll_error = rate_limit_note[0]
+            else:
+                self._last_poll_error = ""
+                if self._rate_limit_reset_ts and time.time() >= self._rate_limit_reset_ts:
+                    self._rate_limit_reset_ts = None
+
             return {
                 "releases": pushed_releases,
                 "prereleases": pushed_prereleases,
@@ -583,6 +623,8 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                 etag=prev_etag,
                 timeout=self.config.github.request_timeout_seconds,
             )
+        except GitHubRateLimitError:
+            raise
         except Exception as exc:
             self.ctx.logger.warning("检查仓库 %s %s 失败: %s", repo, kind, exc)
             return False, None
@@ -634,6 +676,8 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                 etag=prev_etag,
                 timeout=self.config.github.request_timeout_seconds,
             )
+        except GitHubRateLimitError:
+            raise
         except Exception as exc:
             self.ctx.logger.warning("检查仓库 %s Commit 失败: %s", repo, exc)
             return False, []

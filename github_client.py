@@ -25,6 +25,15 @@ except ImportError:  # pragma: no cover
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]+$")
 GITHUB_API_BASE = "https://api.github.com"
+RETRYABLE_HTTP_CODES = {500, 502, 503, 504}
+
+
+class GitHubRateLimitError(RuntimeError):
+    """GitHub API 核心配额耗尽错误，携带配额重置时间戳。"""
+
+    def __init__(self, message: str, *, reset_ts: int | None = None) -> None:
+        super().__init__(message)
+        self.reset_ts = reset_ts
 
 
 def _iso_to_ts(raw_iso: str) -> float:
@@ -115,8 +124,9 @@ def github_get_json(
     etag: str | None = None,
     timeout: int = 15,
     allow_404: bool = True,
+    max_retries: int = 1,
 ) -> tuple[Any | None, str | None, bool]:
-    """发送带可选 ETag 的 GitHub GET 请求，返回 (payload, new_etag, not_modified)。"""
+    """发送带可选 ETag 的 GitHub GET 请求（遇瞬断/5xx 轻量重试 1 次），返回 (payload, new_etag, not_modified)。"""
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"MaiBot-GitHub-Monitor/{PLUGIN_VERSION}",
@@ -128,20 +138,38 @@ def github_get_json(
         headers["If-None-Match"] = etag
 
     req = urllib.request.Request(endpoint, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            new_etag = resp.headers.get("ETag") or etag
-            payload = json.loads(resp.read().decode("utf-8"))
-            return payload, new_etag, False
-    except urllib.error.HTTPError as exc:
-        if exc.code == 304:
-            return None, etag, True
-        if exc.code == 404 and allow_404:
-            return None, etag, False
-        remaining = exc.headers.get("X-RateLimit-Remaining", "unknown") if exc.headers else "unknown"
-        raise RuntimeError(
-            f"GitHub API 请求失败 [{repo_label}] HTTP {exc.code} (rate_remaining={remaining})"
-        ) from exc
+    attempts = max(1, max_retries + 1)
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                new_etag = resp.headers.get("ETag") or etag
+                payload = json.loads(resp.read().decode("utf-8"))
+                return payload, new_etag, False
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                return None, etag, True
+            if exc.code == 404 and allow_404:
+                return None, etag, False
+            remaining = exc.headers.get("X-RateLimit-Remaining", "unknown") if exc.headers else "unknown"
+            reset_raw = exc.headers.get("X-RateLimit-Reset") if exc.headers else None
+            reset_ts = int(reset_raw) if reset_raw and str(reset_raw).isdigit() else None
+            if exc.code in (403, 429) and str(remaining) == "0":
+                raise GitHubRateLimitError(
+                    f"GitHub API 配额已耗尽 [{repo_label}] HTTP {exc.code}",
+                    reset_ts=reset_ts,
+                ) from exc
+            if exc.code in RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
+                time.sleep(1.0)
+                continue
+            raise RuntimeError(
+                f"GitHub API 请求失败 [{repo_label}] HTTP {exc.code} (rate_remaining={remaining})"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError):
+            if attempt + 1 < attempts:
+                time.sleep(1.0)
+                continue
+            raise
+    return None, etag, False
 
 
 def fetch_rate_limit_sync(*, token: str = "", timeout: int = 10) -> dict[str, Any]:

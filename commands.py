@@ -361,10 +361,18 @@ class GitHubCommandHandler:
         wl_users = len([u for u in cfg.command.allowed_user_ids if str(u).strip()])
         limit_mb = cfg.upload.max_file_size_mb
         size_label = f"{limit_mb} MB" if limit_mb > 0 else "不限"
+        if plugin._last_poll_at:
+            poll_info = f"{format_unix_time(plugin._last_poll_at)}（耗时 {plugin._last_poll_duration_ms or 0}ms）"
+            if plugin._last_poll_error:
+                poll_info += f" ⚠️ {plugin._last_poll_error}"
+        else:
+            poll_info = "尚未执行"
+
         lines = [
             f"🩺 GitHub 监控自检报告 (v{PLUGIN_VERSION})",
             DIVIDER,
             f"插件状态：{'已启用' if cfg.plugin.enabled else '已禁用'} | 后台轮询：{'运行中' if task_alive else '未运行'}",
+            f"最近轮询：{poll_info}",
             f"监控模式：{' / '.join(modes) if modes else '全部关闭'}",
             f"检查间隔：{cfg.github.check_interval_seconds} 秒 | Commit 上限：{plugin._get_commit_limit()} 条",
             f"首次初始化推送：{'已开启（建议关闭防刷屏）' if cfg.github.notify_on_first_run else '已关闭'}",
@@ -373,9 +381,36 @@ class GitHubCommandHandler:
             f"自动传群文件：{'已开启（' + str(len(plugin._all_auto_upload_rules())) + ' 条规则）' if cfg.upload.auto_upload_enabled else '未开启'} | 传输：{cfg.upload.transfer_mode} | 上限：{size_label}",
             f"推送目标：{len(resolved_targets)} 个可用" if resolved_targets else "推送目标：⚠️ 未配置或解析失败",
             f"GitHub API：{api_status}",
-            DIVIDER,
-            "【仓库基线状态】",
         ]
+
+        # 若配置了群目标文件夹，逐群检查该目录是否可正常解析
+        folder_input = cfg.upload.group_folder.strip()
+        if folder_input:
+            target_groups = await plugin._uploader.resolve_target_group_ids()
+            if target_groups:
+                folder_parts: list[str] = []
+                for gid, _ in target_groups:
+                    ok_dir, detail = await plugin._uploader.check_group_folder_status(gid, folder_input)
+                    folder_parts.append(f"群 {gid} {'正常' if ok_dir else '⚠️ ' + detail}")
+                lines.append("群文件夹检查：" + "；".join(folder_parts))
+
+        # 检查是否存在指向已移出监控列表的无效快捷规则
+        configured_repo_names: set[str] = set()
+        for spec in specs:
+            try:
+                r_name, _ = parse_repo_spec(spec)
+                configured_repo_names.add(r_name.lower())
+            except ValueError:
+                continue
+        stale_rules = [
+            key
+            for key in plugin._dynamic_rules
+            if key.split("@", 1)[0].strip().lower() not in configured_repo_names
+        ]
+        if stale_rules:
+            lines.append(f"⚠️ 存在 {len(stale_rules)} 条指向未监控仓库的快捷规则：{', '.join(stale_rules)}")
+
+        lines.extend([DIVIDER, "【仓库基线状态】"])
         if not specs:
             lines.append("• 未配置监控仓库")
         else:

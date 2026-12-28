@@ -4,11 +4,20 @@
 
 ## 核心功能
 
-- **三路独立监控**：支持分别开关正式版 Release、Pre-release 与 Commit 监控；携带 `ETag`（`If-None-Match`）节省 API 配额。
+- **三路独立监控**：支持分别开关正式版 Release、Pre-release 与 Commit 监控；携带 `ETag`（`If-None-Match`）节省配额，遇网络瞬断轻量重试，配额耗尽自动短路等待重置。
 - **滚动标签识别**：对 `nightly` 等通用标签基于标题、发布时间与附件变化计算指纹，避免漏推或重复推送。
-- **时序与发送间隔**：同一轮询周期收集全部事件，按实际时间排序（同时间按 Commit → Pre-release → Release），并按配置间隔依次发送。
-- **群文件附件上传**：支持手动下载与按通配符规则自动上传，自动补全版本号或短 Commit 后缀，支持通过群文件夹名称或 ID 指定目录。
+- **时序与发送间隔**：同一轮询周期并发采集更新，按实际时间与同仓库因果顺序（Commit → Pre-release → Release）排序并按配置间隔发送，逐条落盘状态避免中断重推。
+- **群文件附件上传**：支持手动下载与按通配符规则自动上传，自动补全版本号或短 Commit 后缀，支持群文件夹名称解析、多群单次下载复用与 RPC 超时后群文件核查。
 - **权限控制**：所有指令均受用户 QQ 白名单保护。
+
+## 安装与更新
+
+- **插件市场（推荐）**：收录至官方插件市场后，可在 MaiBot WebUI 插件市场中直接安装与在线更新。
+- **Git 克隆安装**：在 MaiBot 的 `plugins/` 目录下克隆本仓库，后续在目录内执行 `git pull` 并重载插件即可保留 `config.toml` 完成更新：
+  ```bash
+  git clone https://github.com/VenenoSix24/maibot_github_monitor.git
+  ```
+- **ZIP 压缩包安装**：下载 GitHub Release 发布的 `github_monitor_v*.zip`（或本地运行 `python3 scripts/pack.py` 生成），通过 MaiBot WebUI 导入或覆盖解压到插件目录（包内不含 `config.toml`，不会覆盖已有配置）。
 
 ## 可用指令（仅白名单用户可触发）
 
@@ -28,16 +37,17 @@
 - `/gh folders`（别名 `/gh folder`、`/gh 文件夹`）：查看当前群根目录文件夹名称与对应 ID
 
 ### 自检与帮助
-- `/gh doctor`（别名 `/gh status`、`/gh selfcheck`、`/gh 自检`）：自检插件配置、GitHub API 配额、推送目标与上传配置
+- `/gh doctor`（别名 `/gh status`、`/gh selfcheck`、`/gh 自检`）：自检插件配置、最近轮询状态、GitHub API 配额、推送目标、群文件夹与快捷规则
 - `/gh help`（别名 `/gh h`、`/gh 帮助`）：显示指令帮助
 
 ## 关键配置说明
 
-插件配置在 MaiBot WebUI 中管理（对应 `plugins/github_monitor/config.toml`，增量升级不会被覆盖）：
+插件配置在 MaiBot WebUI 中管理（对应插件目录下的 `config.toml`，更新插件时不会被覆盖）：
 
+- **推送目标（`notify.qq_group_ids` / `notify.stream_ids`）**：二选一即可，两者均支持填写多个并自动合并去重。推送到多个 QQ 群时，直接将所有群号填在「推送 QQ 群号」（换行或逗号分隔），「推送聊天流」留空即可。
 - **消息发送间隔（`notify.message_send_interval_seconds`）**：默认 `1.5` 秒（范围 `0`–`30`），用于控制连续推送消息及发完版本通知后上传文件前的间隔。
 - **上传提示开关（`upload.notify_uploading`）**：默认关闭（`false`）。上传成功默认静默，开启后会在上传前发送「正在上传群文件」提示；上传失败始终告警。
-- **群文件目标文件夹（`upload.group_folder`）**：支持直接填文件夹名称（如 `自动上传_未归类`）或文件夹 ID，留空传至根目录。可通过 `/gh folders` 查询当前群可用目录。
+- **群文件目标文件夹（`upload.group_folder`）**：支持直接填文件夹名称（如 `自动上传_未归类`）或文件夹 ID，留空传至根目录。配置了多个目标群时，各群均需存在同名目录（可用 `/gh doctor` 逐群核查）。
 - **单文件体积上限（`upload.max_file_size_mb`）**：默认 `100` MB，填 `0` 表示不限制体积。
 
 ## 自动上传筛选规则示例
@@ -51,15 +61,18 @@ MyApp@pre => *.ipa
 ToolRepo@release => *win*x64*.zip
 ```
 
+仓库选择器支持精确匹配（`owner/repo`）、短名匹配（`repo`）以及显式通配符（如 `app*`），不支持无边界子串匹配。
+
 ## 跨容器传输模式
 
 - `url`（默认，无需修改 `docker-compose.yml`）：将下载直链与重命名后的文件名交给 SnowLuma 拉取并上传。
-- `shared_dir`（适合大文件或 SnowLuma 无法直拉 URL 时）：在两个容器挂载同一目录（如 `./data/shared-files:/shared-files`），插件下载后传完即删。
-- `base64`（无需修改 `docker-compose.yml`，适合 ≤20 MB 的小文件）。
+- `shared_dir`（适合大文件或 SnowLuma 无法直拉 URL 时）：在两个容器挂载同一目录（如 `./data/shared-files:/shared-files`），插件下载后传完即删（多群推送时自动复用单次下载）。
+- `base64`（无需修改 `docker-compose.yml`，仅支持 ≤20 MB 的小文件）。
 
-## 本地开发与验证
+## 本地开发、打包与验证
 
 ```bash
-python3 -B -c "import ast, json, pathlib; ast.parse(pathlib.Path('plugin.py').read_text()); ast.parse(pathlib.Path('assets.py').read_text()); json.loads(pathlib.Path('_manifest.json').read_text())"
+python3 -B -c "import ast, json, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('.').glob('*.py')]; json.loads(pathlib.Path('_manifest.json').read_text())"
 uv run --with pydantic python3 -B -m unittest discover -s tests -v
+python3 scripts/pack.py
 ```

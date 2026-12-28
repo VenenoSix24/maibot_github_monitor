@@ -290,6 +290,19 @@ class SnowLumaUploader:
             f"未在群 {group_id} 中找到名为「{raw}」的群文件夹（请确认名称完全一致或发 /gh folders 查看）"
         )
 
+    async def check_group_folder_status(self, group_id: str, folder_input: str) -> tuple[bool, str]:
+        """供 /gh doctor 诊断指定群的目标文件夹是否可用。"""
+        raw = folder_input.strip()
+        if not raw:
+            return True, "根目录"
+        if raw.startswith("/"):
+            return True, f"指定 ID ({raw})"
+        try:
+            folder_id = await self.resolve_group_folder_id(group_id, raw)
+            return True, f"{raw} ({folder_id})"
+        except Exception as exc:
+            return False, str(exc)
+
     async def resolve_fallback_commit_sha(
         self,
         release: ReleaseInfo,
@@ -328,14 +341,13 @@ class SnowLumaUploader:
             timeout=min(10, self._plugin.config.github.request_timeout_seconds),
         )
 
-    async def upload_asset_to_snowluma(
+    async def _prepare_transfer_payload(
         self,
         asset: ReleaseAsset,
         *,
-        group_id: str,
         final_name: str,
-    ) -> None:
-        """按配置的传输模式将单个附件上传至指定 QQ 群文件。"""
+    ) -> tuple[str, Path | None]:
+        """按传输模式准备 file 参数与待清理的本地临时文件路径。"""
         upload_cfg = self._plugin.config.upload
         limit_mb = int(upload_cfg.max_file_size_mb)
         max_bytes = limit_mb * 1024 * 1024 if limit_mb > 0 else 0
@@ -344,35 +356,34 @@ class SnowLumaUploader:
 
         mode = upload_cfg.transfer_mode
         timeout = int(upload_cfg.download_timeout_seconds)
-        temp_local_file: Path | None = None
         unique_prefix = uuid.uuid4().hex[:8]
 
-        try:
-            if mode == "url":
-                file_param = asset.download_url
-            elif mode == "shared_dir":
-                local_dir = upload_cfg.shared_dir.strip()
-                if not local_dir:
-                    raise ValueError("shared_dir 模式下未配置「MaiBot 共享目录路径」")
-                remote_dir = upload_cfg.snowluma_shared_dir.strip() or local_dir
-                # 加随机前缀隔离临时文件名，避免多群并发上传同名文件互相覆盖或误删
-                temp_name = f"{unique_prefix}_{final_name}"
-                temp_local_file = Path(local_dir) / temp_name
-                await asyncio.to_thread(
-                    download_file_stream_sync,
-                    asset.download_url,
-                    temp_local_file,
-                    max_bytes=max_bytes,
-                    timeout=timeout,
+        if mode == "url":
+            return asset.download_url, None
+        if mode == "shared_dir":
+            local_dir = upload_cfg.shared_dir.strip()
+            if not local_dir:
+                raise ValueError("shared_dir 模式下未配置「MaiBot 共享目录路径」")
+            remote_dir = upload_cfg.snowluma_shared_dir.strip() or local_dir
+            # 加随机前缀隔离临时文件名，避免多群并发上传同名文件互相覆盖或误删
+            temp_name = f"{unique_prefix}_{final_name}"
+            temp_local_file = Path(local_dir) / temp_name
+            await asyncio.to_thread(
+                download_file_stream_sync,
+                asset.download_url,
+                temp_local_file,
+                max_bytes=max_bytes,
+                timeout=timeout,
+            )
+            return f"{remote_dir.rstrip('/')}/{temp_name}", temp_local_file
+        if mode == "base64":
+            if asset.size > BASE64_MAX_BYTES:
+                raise ValueError(
+                    f"base64 模式仅支持 ≤20 MB 文件（当前 {format_file_size(asset.size)}），请改用 url 或 shared_dir 模式"
                 )
-                file_param = f"{remote_dir.rstrip('/')}/{temp_name}"
-            elif mode == "base64":
-                if asset.size > BASE64_MAX_BYTES:
-                    raise ValueError(
-                        f"base64 模式仅支持 ≤20 MB 文件（当前 {format_file_size(asset.size)}），请改用 url 或 shared_dir 模式"
-                    )
-                effective_max = min(max_bytes, BASE64_MAX_BYTES) if max_bytes > 0 else BASE64_MAX_BYTES
-                temp_local_file = Path(self._plugin.ctx.paths.runtime_dir) / f"{unique_prefix}_{final_name}"
+            effective_max = min(max_bytes, BASE64_MAX_BYTES) if max_bytes > 0 else BASE64_MAX_BYTES
+            temp_local_file = Path(self._plugin.ctx.paths.runtime_dir) / f"{unique_prefix}_{final_name}"
+            try:
                 await asyncio.to_thread(
                     download_file_stream_sync,
                     asset.download_url,
@@ -384,9 +395,31 @@ class SnowLumaUploader:
                     lambda p: base64.b64encode(p.read_bytes()).decode("ascii"),
                     temp_local_file,
                 )
-                file_param = f"base64://{encoded}"
+                return f"base64://{encoded}", None
+            finally:
+                if temp_local_file.exists():
+                    temp_local_file.unlink(missing_ok=True)
+        raise ValueError(f"未知的传输模式: {mode}")
+
+    async def upload_asset_to_snowluma(
+        self,
+        asset: ReleaseAsset,
+        *,
+        group_id: str,
+        final_name: str,
+        prepared_file_param: str | None = None,
+    ) -> None:
+        """按配置的传输模式将单个附件上传至指定 QQ 群文件（可复用已下载好的 file 参数）。"""
+        upload_cfg = self._plugin.config.upload
+        temp_local_file: Path | None = None
+
+        try:
+            if prepared_file_param is not None:
+                file_param = prepared_file_param
             else:
-                raise ValueError(f"未知的传输模式: {mode}")
+                file_param, temp_local_file = await self._prepare_transfer_payload(
+                    asset, final_name=final_name
+                )
 
             params: dict[str, Any] = {
                 "group_id": int(group_id),
@@ -435,6 +468,7 @@ class SnowLumaUploader:
         group_id: str,
         stream_id: str,
         commit_sha: str = "",
+        prepared_payloads: dict[str, str] | None = None,
     ) -> None:
         """批量上传同仓库多个附件：合并开始提示（默认关闭），上传成功静默，失败必告警。"""
         tasks: list[tuple[ReleaseAsset, str, tuple[str, str]]] = []
@@ -474,7 +508,13 @@ class SnowLumaUploader:
             failures: list[str] = []
             for asset, final_name, _ in tasks:
                 try:
-                    await self.upload_asset_to_snowluma(asset, group_id=group_id, final_name=final_name)
+                    preloaded = (prepared_payloads or {}).get(asset.download_url)
+                    await self.upload_asset_to_snowluma(
+                        asset,
+                        group_id=group_id,
+                        final_name=final_name,
+                        prepared_file_param=preloaded,
+                    )
                 except Exception as exc:
                     ctx.logger.error("上传群文件失败 [%s -> 群 %s]: %s", final_name, group_id, exc)
                     failures.append(f"• {final_name}：{exc}")
@@ -489,7 +529,7 @@ class SnowLumaUploader:
                 self._active_uploads.discard(lock_key)
 
     async def auto_upload_release_assets(self, release: ReleaseInfo) -> bool:
-        """按自动上传规则筛选并将匹配的 Release 附件上传至全部目标群；返回是否触发了上传/提示。"""
+        """按自动上传规则筛选并将匹配的 Release 附件上传至全部目标群；多群复用单次下载。"""
         upload_cfg = self._plugin.config.upload
         if not upload_cfg.auto_upload_enabled or not release.assets:
             return False
@@ -529,12 +569,41 @@ class SnowLumaUploader:
 
         await self._plugin._sleep_send_interval()
         commit_sha = await self.resolve_fallback_commit_sha(release, assets=matched)
-        for gid, sid in targets:
-            await self.upload_assets_batch(
-                release,
-                matched,
-                group_id=gid,
-                stream_id=sid,
-                commit_sha=commit_sha,
-            )
+
+        # 多群使用 shared_dir / base64 时先下载一次并在各群间复用，结束后统一清理临时文件
+        prepared_payloads: dict[str, str] = {}
+        shared_temp_files: list[Path] = []
+        if len(targets) > 1 and upload_cfg.transfer_mode in {"shared_dir", "base64"}:
+            for asset in matched:
+                final_name, _ = build_upload_filename(
+                    asset.name,
+                    tag_name=release.tag_name,
+                    release_name=release.name,
+                    release_body=release.body,
+                    published_at=release.published_at,
+                    asset_updated_at=asset.updated_at,
+                    commit_sha=commit_sha,
+                )
+                try:
+                    file_param, temp_file = await self._prepare_transfer_payload(asset, final_name=final_name)
+                    prepared_payloads[asset.download_url] = file_param
+                    if temp_file is not None:
+                        shared_temp_files.append(temp_file)
+                except Exception as exc:
+                    self._plugin.ctx.logger.warning("预下载附件 %s 失败，将回退逐群重试: %s", final_name, exc)
+
+        try:
+            for gid, sid in targets:
+                await self.upload_assets_batch(
+                    release,
+                    matched,
+                    group_id=gid,
+                    stream_id=sid,
+                    commit_sha=commit_sha,
+                    prepared_payloads=prepared_payloads or None,
+                )
+        finally:
+            for temp_file in shared_temp_files:
+                if temp_file.exists():
+                    temp_file.unlink(missing_ok=True)
         return True
