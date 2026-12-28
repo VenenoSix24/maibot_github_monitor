@@ -59,7 +59,9 @@ SEMVER_RE = re.compile(
     r"(?<![A-Za-z0-9])v?\d+\.\d+(?:\.\d+)*(?:[-._]?(?:alpha|beta|rc|pre|dev|nightly)[._-]?\d*)?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-SHORT_COMMIT_RE = re.compile(r"(?:^|[-_. +(\[:])([0-9a-f]{7,10})(?=$|[-_. +)\],])", re.IGNORECASE)
+COMMIT_URL_RE = re.compile(r"/commit/([0-9a-f]{7,40})(?![0-9a-f])", re.IGNORECASE)
+COMPARE_URL_RE = re.compile(r"/compare/[^\s/]+\.\.\.([0-9a-f]{7,40})(?![0-9a-f])", re.IGNORECASE)
+HEX_COMMIT_RE = re.compile(r"(?:^|[-_. +(\[:/`])([0-9a-f]{7,40})(?=$|[-_. +)\],/`])", re.IGNORECASE)
 INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\s]+')
 
 
@@ -86,6 +88,7 @@ class AutoUploadRule:
 
 
 def format_file_size(size_bytes: int) -> str:
+    """将字节数格式化为人类可读的体积字符串。"""
     if size_bytes < 1024:
         return f"{size_bytes} B"
     kb = size_bytes / 1024
@@ -98,6 +101,7 @@ def format_file_size(size_bytes: int) -> str:
 
 
 def split_filename_ext(filename: str) -> tuple[str, str]:
+    """拆分文件名主干与扩展名，优先保留复合扩展名（如 .tar.gz）。"""
     lower = filename.lower()
     for ext in COMPOUND_EXTENSIONS:
         if lower.endswith(ext) and len(filename) > len(ext):
@@ -109,29 +113,46 @@ def split_filename_ext(filename: str) -> tuple[str, str]:
 
 
 def sanitize_token(raw: str) -> str:
+    """清洗作为文件名后缀的标识串。"""
     cleaned = INVALID_FILENAME_CHARS_RE.sub("-", raw.strip())
     return cleaned.strip("-.")
 
 
 def is_generic_tag(tag_name: str) -> bool:
+    """判断是否为 nightly/latest 等不带唯一版本号的通用滚动标签。"""
     return tag_name.strip().lower() in GENERIC_TAGS
 
 
-def _extract_hex_commit(text: str) -> str | None:
-    for match in SHORT_COMMIT_RE.finditer(text):
+def _is_valid_hex_sha(token: str) -> bool:
+    """要求同时包含数字与 a-f，排除纯数字日期/版本号与纯英文单词误匹配。"""
+    has_digit = any(ch.isdigit() for ch in token)
+    has_hex_alpha = any("a" <= ch <= "f" for ch in token)
+    return has_digit and has_hex_alpha
+
+
+def extract_commit_sha_from_text(text: str) -> str | None:
+    """从 Release 标题或正文中提取 7 位短 Commit SHA（支持 7-40 位及 GitHub URL）。"""
+    if not text:
+        return None
+    # 优先匹配 /commit/<sha> 与 /compare/old...<new_sha>，避免误抓对比链接左侧的旧提交
+    for pattern in (COMMIT_URL_RE, COMPARE_URL_RE):
+        for match in pattern.finditer(text):
+            token = match.group(1).lower()
+            if _is_valid_hex_sha(token):
+                return token[:7]
+    for match in HEX_COMMIT_RE.finditer(text):
         token = match.group(1).lower()
-        has_digit = any(ch.isdigit() for ch in token)
-        has_hex_alpha = any("a" <= ch <= "f" for ch in token)
-        if has_digit and has_hex_alpha:
-            return token
+        if _is_valid_hex_sha(token):
+            return token[:7]
     return None
 
 
 def has_version_or_commit(filename: str, tag_name: str = "") -> bool:
+    """判断附件原文件名是否已包含版本号、短 Commit 或非通用 Tag。"""
     stem, _ = split_filename_ext(filename)
     if SEMVER_RE.search(stem):
         return True
-    if _extract_hex_commit(stem):
+    if extract_commit_sha_from_text(stem):
         return True
 
     tag = tag_name.strip()
@@ -153,10 +174,13 @@ def build_upload_filename(
     release_name: str = "",
     release_body: str = "",
     published_at: str = "",
+    asset_updated_at: str = "",
     commit_sha: str = "",
 ) -> tuple[str, str | None]:
     """生成适合上传群文件的最终文件名（后缀式自动补全版本或短 Commit）。"""
-    safe_orig = INVALID_FILENAME_CHARS_RE.sub("_", asset_name.strip()) or "release_asset"
+    safe_orig = INVALID_FILENAME_CHARS_RE.sub("_", asset_name.strip())
+    if not safe_orig or safe_orig in {".", ".."}:
+        safe_orig = "release_asset"
     if has_version_or_commit(safe_orig, tag_name):
         return safe_orig, None
 
@@ -166,19 +190,22 @@ def build_upload_filename(
         suffix = sanitize_token(tag)
     else:
         ver_match = SEMVER_RE.search(release_name or "")
-        commit_match = _extract_hex_commit(release_name or "") or _extract_hex_commit(
-            (release_body or "")[:400]
+        # 滚动标签下 Release 正文/标题里的 commit 通常比静态 tag SHA 更准确，因此优先于外部 commit_sha
+        commit_match = extract_commit_sha_from_text(release_name or "") or extract_commit_sha_from_text(
+            release_body or ""
         )
         short_sha = commit_sha.strip()[:7] if commit_sha.strip() else ""
-        date_ymd = re.sub(r"\D", "", (published_at or "")[:10])
+        # 滚动标签的 published_at 常为历史建 tag 时间，日期回退优先取附件自身更新时间
+        effective_date = asset_updated_at or published_at or ""
+        date_ymd = re.sub(r"\D", "", effective_date[:10])
 
         extra = ""
         if ver_match:
             extra = sanitize_token(ver_match.group(0))
-        elif short_sha:
-            extra = short_sha
         elif commit_match:
             extra = commit_match
+        elif short_sha:
+            extra = short_sha
         elif len(date_ymd) == 8:
             extra = date_ymd
 
@@ -200,7 +227,7 @@ def parse_auto_upload_rules(raw_rules: Iterable[str]) -> list[AutoUploadRule]:
 
     支持两种写法：
     1) 简写全局规则（直接写文件通配符，对所有监控仓库生效）：`*.ipa` 或 `*.ipa, !*debug*`
-    2) 指定仓库规则：`LiveContainer@pre => *.ipa, !*debug*`（也兼容单箭头 `->` 或中文 `＝>`）
+    2) 指定仓库规则：`LiveContainer@pre => *.ipa, !*debug*`（兼容 `->`、`＝>`）
     """
     parsed: list[AutoUploadRule] = []
     for raw in raw_rules:
@@ -256,12 +283,18 @@ def parse_auto_upload_rules(raw_rules: Iterable[str]) -> list[AutoUploadRule]:
 
 
 def _rule_matches_repo(selector: str, repo: str) -> bool:
+    """按精确仓库名、短仓库名或显式通配符匹配规则，避免无边界子串误命中。"""
     repo_l = repo.lower()
     short_l = repo_l.split("/", 1)[-1]
-    return selector in {"*", "all"} or selector == repo_l or selector == short_l or selector in repo_l
+    if selector in {"*", "all"} or selector == repo_l or selector == short_l:
+        return True
+    if any(ch in selector for ch in ("*", "?", "[")):
+        return fnmatch.fnmatch(repo_l, selector) or fnmatch.fnmatch(short_l, selector)
+    return False
 
 
 def is_junk_asset(filename: str) -> bool:
+    """判断是否为常见校验和、签名或调试符号等非安装文件。"""
     lower = filename.lower()
     return any(fnmatch.fnmatch(lower, pat) for pat in JUNK_PATTERNS)
 

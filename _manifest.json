@@ -2,19 +2,19 @@
   "manifest_version": 2,
   "id": "maibot.repo_monitor",
   "name": "GitHub Release & Commit 监控",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "定时检测指定 GitHub 仓库的正式版 Release、Pre-release（含 nightly 滚动发布）与 Commit 更新，支持合并群文件上传提示、/gh help 帮助与 /gh rule 快捷规则。",
   "plugin_type": "automation",
   "author": {
-    "name": "MaiBot Community",
-    "url": "https://github.com/Mai-with-u"
+    "name": "VenenoSix24",
+    "url": "https://github.com/VenenoSix24"
   },
   "license": "MIT",
   "urls": {
-    "repository": "https://github.com/Mai-with-u/MaiBot",
-    "homepage": "https://github.com/Mai-with-u/MaiBot",
-    "documentation": "https://github.com/Mai-with-u/maibot-plugin-sdk/blob/main/docs/guide.md",
-    "issues": "https://github.com/Mai-with-u/MaiBot/issues"
+    "repository": "https://github.com/VenenoSix24/maibot_github_monitor",
+    "homepage": "https://github.com/VenenoSix24/maibot_github_monitor",
+    "documentation": "https://github.com/VenenoSix24/maibot_github_monitor#readme",
+    "issues": "https://github.com/VenenoSix24/maibot_github_monitor/issues"
   },
   "host_application": {
     "min_version": "1.2.0",
