@@ -73,6 +73,5 @@ ToolRepo@release => *win*x64*.zip
 
 ```bash
 python3 -B -c "import ast, json, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('.').glob('*.py')]; json.loads(pathlib.Path('_manifest.json').read_text())"
-uv run --with pydantic python3 -B -m unittest discover -s tests -v
 python3 scripts/pack.py
 ```
