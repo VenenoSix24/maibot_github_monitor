@@ -8,7 +8,7 @@ from typing import Any, Literal
 import pydantic
 from maibot_sdk import Field, PluginConfigBase
 
-PLUGIN_VERSION = "1.9.0"
+PLUGIN_VERSION = "1.10.0"
 
 
 def _coerce_str_list(value: Any) -> Any:

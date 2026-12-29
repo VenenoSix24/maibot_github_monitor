@@ -100,14 +100,40 @@ class CommitInfo:
     committed_date: str = ""
 
 
+GITHUB_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+)(?:/tree/([^\s#?]+))?.*$",
+    re.IGNORECASE,
+)
+
+
 def parse_repo_spec(raw: str) -> tuple[str, str]:
-    """解析 owner/repo[@branch] 仓库规格并校验格式。"""
+    """解析 owner/repo[@branch] 或 GitHub 仓库链接并校验格式（自动清理多余空格与 .git 后缀）。"""
     text = raw.strip()
+    url_branch = ""
+    url_match = GITHUB_URL_RE.match(text)
+    if url_match:
+        owner = url_match.group(1).strip()
+        repo_name = url_match.group(2).strip()
+        if repo_name.lower().endswith(".git"):
+            repo_name = repo_name[:-4]
+        text = f"{owner}/{repo_name}"
+        url_branch = (url_match.group(3) or "").strip()
+
     if "@" in text:
-        repo, branch = text.split("@", 1)
-        repo, branch = repo.strip(), branch.strip()
+        repo_part, branch = text.split("@", 1)
+        branch = branch.strip()
     else:
-        repo, branch = text, ""
+        repo_part, branch = text, url_branch
+
+    # 容错斜杠两侧误输入的空格（如 "huami1314/ facet"）以及尾部 .git
+    if "/" in repo_part:
+        owner_part, name_part = repo_part.split("/", 1)
+        name_clean = name_part.strip()
+        if name_clean.lower().endswith(".git"):
+            name_clean = name_clean[:-4]
+        repo = f"{owner_part.strip()}/{name_clean}"
+    else:
+        repo = repo_part.strip()
 
     if not REPO_PATTERN.fullmatch(repo):
         raise ValueError(f"非法仓库格式，应为 owner/repo 或 owner/repo@branch: {raw!r}")

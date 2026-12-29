@@ -171,8 +171,8 @@ class GitHubCommandHandler:
 
         if "/" in query:
             try:
-                parse_repo_spec(query)
-                return [query], None
+                repo, branch = parse_repo_spec(query)
+                return [f"{repo}@{branch}" if branch else repo], None
             except ValueError as exc:
                 return [], str(exc)
 
@@ -291,6 +291,192 @@ class GitHubCommandHandler:
             f"✅ 已设置自动上传规则：{key} => {pattern}\n"
             f"发 /gh files {'pre ' if scope_suffix == '@pre' else ''}{parts[0]} 可立即预览效果。{switch_tip}"
         )
+        return await self._reply(stream_id, msg)
+
+    async def handle_add_repo(self, kwargs: dict[str, Any]) -> tuple[bool, str, int]:
+        ok, stream_id, _, raw_text = await self.guard_command(kwargs)
+        if not ok:
+            return False, "unauthorized", 2
+
+        arg = re.sub(r"^/(?:gh\s+(?:add|添加)|ghadd)\s*", "", raw_text, flags=re.IGNORECASE).strip()
+        parts = arg.split()
+        if not parts:
+            return await self._reply(
+                stream_id,
+                "用法：/gh add [pre|release] <owner/repo|GitHub链接> [自动上传规则...]\n"
+                "例如：/gh add https://github.com/Leviidev/Husk *.ipa",
+            )
+
+        scope_suffix = ""
+        if parts[0].lower() in {"pre", "prerelease", "pre-release"}:
+            scope_suffix = "@pre"
+            parts = parts[1:]
+        elif parts[0].lower() in {"release", "rel"}:
+            scope_suffix = "@release"
+            parts = parts[1:]
+
+        if not parts:
+            return await self._reply(stream_id, "请提供仓库名称或 GitHub 链接，例如：/gh add owner/repo *.ipa")
+
+        try:
+            repo, branch = parse_repo_spec(parts[0])
+        except ValueError as exc:
+            return await self._reply(stream_id, str(exc))
+
+        norm_spec = f"{repo}@{branch}" if branch else repo
+        spec_key = norm_spec.lower()
+        plugin = self._plugin
+        existing_keys = {s.lower() for s in plugin._configured_repos()}
+        newly_added = spec_key not in existing_keys
+
+        if newly_added:
+            # 若曾被 /gh del 屏蔽过，先从屏蔽列表中解除
+            plugin._dynamic_repos_removed = [
+                r for r in plugin._dynamic_repos_removed if plugin._normalize_spec_display(r).lower() != spec_key
+            ]
+            static_keys = {plugin._normalize_spec_display(r).lower() for r in plugin.config.github.repos}
+            added_keys = {plugin._normalize_spec_display(r).lower() for r in plugin._dynamic_repos_added}
+            if spec_key not in static_keys and spec_key not in added_keys:
+                plugin._dynamic_repos_added.append(norm_spec)
+            plugin._save_dynamic_repos()
+
+        rule_msg = ""
+        rule_tokens = parts[1:]
+        if rule_tokens:
+            pattern = ", ".join(rule_tokens)
+            rule_key = f"{repo}{scope_suffix}"
+            plugin._dynamic_rules[rule_key] = pattern
+            plugin._save_dynamic_rules()
+            rule_msg = f"规则：{rule_key} => {pattern}"
+        elif not newly_added:
+            return await self._reply(
+                stream_id,
+                f"仓库 {norm_spec} 已在监控列表中（如需绑定上传规则可附带通配符，如 /gh add {norm_spec} *.ipa）。",
+            )
+
+        # 即时校验最新 Release / Pre-release，静默初始化基线并预览命中附件
+        preview_lines: list[str] = []
+        cfg = plugin.config
+        state_entry = plugin._state.setdefault(repo, {})
+        state_changed = False
+
+        check_modes: list[tuple[bool, str]] = []
+        if scope_suffix == "@pre":
+            check_modes.append((True, "Pre-release"))
+        elif scope_suffix == "@release":
+            check_modes.append((False, "Release"))
+        else:
+            if cfg.github.monitor_releases:
+                check_modes.append((False, "Release"))
+            if cfg.github.monitor_prereleases:
+                check_modes.append((True, "Pre-release"))
+
+        for only_pre, label in check_modes:
+            try:
+                rel, new_etag, _ = await asyncio.to_thread(
+                    fetch_latest_release_sync,
+                    repo,
+                    token=cfg.github.token,
+                    only_prerelease=only_pre,
+                    timeout=cfg.github.request_timeout_seconds,
+                )
+            except Exception as exc:
+                preview_lines.append(f"{label}：检查失败（{exc}）")
+                continue
+
+            if rel is None:
+                preview_lines.append(f"{label}：暂无")
+                continue
+
+            tag_key = "prerelease_tag" if only_pre else "release_tag"
+            fp_key = "prerelease_fp" if only_pre else "release_fp"
+            etag_key = "prerelease_etag" if only_pre else "release_etag"
+            if newly_added and not state_entry.get(fp_key):
+                state_entry[tag_key] = rel.tag_name
+                state_entry[fp_key] = rel.fingerprint()
+                state_entry[etag_key] = new_etag or ""
+                state_changed = True
+
+            matched, _, _ = match_auto_upload_assets(
+                repo,
+                rel.assets,
+                is_prerelease=rel.prerelease,
+                raw_rules=plugin._all_auto_upload_rules(),
+                default_scope=cfg.upload.auto_upload_scope,
+                exclude_junk=cfg.upload.exclude_junk_files,
+                max_file_size_mb=cfg.upload.max_file_size_mb,
+                max_files_per_release=cfg.upload.max_auto_files_per_release,
+            )
+            if matched:
+                names = ", ".join(a.name for a in matched)
+                preview_lines.append(f"{label}：{rel.tag_name}（命中自动上传：{names}）")
+            else:
+                preview_lines.append(f"{label}：{rel.tag_name}（附件 {len(rel.assets)} 个，当前无自动上传命中）")
+
+        if state_changed:
+            plugin._save_state()
+
+        header = f"✅ 已添加监控仓库：{norm_spec}" if newly_added else f"✅ 已更新仓库规则：{norm_spec}"
+        lines = [header]
+        if rule_msg:
+            lines.append(rule_msg)
+        lines.extend(preview_lines)
+        return await self._reply(stream_id, "\n".join(lines))
+
+    async def handle_del_repo(self, kwargs: dict[str, Any]) -> tuple[bool, str, int]:
+        ok, stream_id, _, raw_text = await self.guard_command(kwargs)
+        if not ok:
+            return False, "unauthorized", 2
+
+        arg = re.sub(r"^/(?:gh\s+(?:del|rm|remove|delete|删除)|ghdel)\s*", "", raw_text, flags=re.IGNORECASE).strip()
+        if not arg:
+            return await self._reply(stream_id, "用法：/gh del <仓库编号|关键词|owner/repo>")
+
+        specs, err = self.resolve_target_specs(arg)
+        if err:
+            return await self._reply(stream_id, err)
+
+        plugin = self._plugin
+        target_spec = plugin._normalize_spec_display(specs[0])
+        target_key = target_spec.lower()
+        repo, _ = parse_repo_spec(target_spec)
+
+        configured_keys = {s.lower() for s in plugin._configured_repos()}
+        if target_key not in configured_keys:
+            return await self._reply(stream_id, f"仓库 {target_spec} 不在当前监控列表中。")
+
+        plugin._dynamic_repos_added = [
+            r for r in plugin._dynamic_repos_added if plugin._normalize_spec_display(r).lower() != target_key
+        ]
+        static_keys = {plugin._normalize_spec_display(r).lower() for r in plugin.config.github.repos}
+        from_static = target_key in static_keys
+        if from_static:
+            removed_keys = {plugin._normalize_spec_display(r).lower() for r in plugin._dynamic_repos_removed}
+            if target_key not in removed_keys:
+                plugin._dynamic_repos_removed.append(target_spec)
+        plugin._save_dynamic_repos()
+
+        # 若该仓库已无其他分支仍在监控中，联动清理动态快捷规则
+        remaining_repos = {
+            parse_repo_spec(s)[0].lower()
+            for s in plugin._configured_repos()
+            if "/" in s
+        }
+        removed_rules: list[str] = []
+        if repo.lower() not in remaining_repos:
+            removed_rules = [
+                k for k in list(plugin._dynamic_rules) if k.lower() == repo.lower() or k.lower().startswith(f"{repo.lower()}@")
+            ]
+            for k in removed_rules:
+                del plugin._dynamic_rules[k]
+            if removed_rules:
+                plugin._save_dynamic_rules()
+
+        msg = f"✅ 已移除监控仓库：{target_spec}"
+        if removed_rules:
+            msg += f"（同时清理了 {len(removed_rules)} 条快捷规则）"
+        if from_static:
+            msg += "\n提示：该仓库原本写在 WebUI 配置中，已在本地屏蔽；如需彻底清理可顺手从 WebUI 移除。"
         return await self._reply(stream_id, msg)
 
     async def handle_list_repos(self, kwargs: dict[str, Any]) -> tuple[bool, str, int]:

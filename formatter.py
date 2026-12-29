@@ -186,6 +186,8 @@ def format_help_message() -> str:
             DIVIDER,
             "【仓库与版本查询】",
             "• /gh list — 查看已监控仓库与编号",
+            "• /gh add [pre|release] <仓库|链接> [规则] — 添加监控",
+            "• /gh del <编号|词|仓库> — 移除监控并清理规则",
             "• /gh release [编号|词] — 查最新正式版",
             "• /gh pre [编号|词] — 查最新 Pre-release",
             "• /gh commit [编号|词] [条数] — 查最新提交",

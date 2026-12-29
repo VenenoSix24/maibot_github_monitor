@@ -23,6 +23,8 @@
 
 ### 仓库与版本查询
 - `/gh list`（别名 `/gh repos`、`/gh 列表`）：列出已监控仓库编号与基线状态
+- `/gh add [pre|release] <仓库|GitHub链接> [规则...]`（别名 `/ghadd`）：添加监控仓库并可选绑定自动上传规则（即时校验并静默初始化基线）
+- `/gh del <编号|关键词|owner/repo>`（别名 `/ghdel`、`/gh rm`、`/gh remove`）：移除监控仓库并联动清理其快捷上传规则
 - `/gh release [编号|关键词|owner/repo]`：查询最新正式版 Release
 - `/gh pre [编号|关键词|owner/repo]`：查询最新 Pre-release
 - `/gh commit [编号|关键词|owner/repo[@branch]] [条数]`：查询最新 Commit
@@ -59,9 +61,10 @@
 MyApp => *.ipa, !*debug*
 MyApp@pre => *.ipa
 ToolRepo@release => *win*x64*.zip
+NoUploadRepo => !*
 ```
 
-仓库选择器支持精确匹配（`owner/repo`）、短名匹配（`repo`）以及显式通配符（如 `app*`），不支持无边界子串匹配。
+仓库选择器支持精确匹配（`owner/repo`）、短名匹配（`repo`）以及显式通配符（如 `app*`），不支持无边界子串匹配。配置了全局规则（如 `*.ipa`）时，可用 `仓库名 => !*` 或 `仓库名 => off`（支持 `@pre`/`@release`）对单个仓库禁用自动上传。
 
 ## 跨容器传输模式
 

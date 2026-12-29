@@ -79,12 +79,13 @@ class ReleaseAsset:
 
 @dataclass(slots=True)
 class AutoUploadRule:
-    """单条自动上传筛选规则（支持全局简写 *.ipa 或按仓库 repo => *.ipa）。"""
+    """单条自动上传筛选规则（支持全局简写 *.ipa、按仓库 repo => *.ipa 或单仓库禁用 repo => !* / off）。"""
 
     repo_selector: str  # "*" 表示全部仓库
     scope: str  # "release" | "prerelease" | "both" | ""
     include_patterns: list[str]
     exclude_patterns: list[str]
+    disable_upload: bool = False
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -259,18 +260,33 @@ def parse_auto_upload_rules(raw_rules: Iterable[str]) -> list[AutoUploadRule]:
 
         includes: list[str] = []
         excludes: list[str] = []
+        disable_upload = False
         for token in re.split(r"[,，|]+", right):
             pat = token.strip()
             if not pat:
+                continue
+            pat_l = pat.lower()
+            if pat_l in {"off", "none", "disable", "disabled", "!*"}:
+                disable_upload = True
                 continue
             if pat.startswith("!"):
                 excl = pat[1:].strip()
                 if excl:
                     excludes.append(excl.lower())
             else:
-                includes.append(pat.lower())
+                includes.append(pat_l)
 
-        if includes:
+        if disable_upload:
+            parsed.append(
+                AutoUploadRule(
+                    repo_selector=selector.lower(),
+                    scope=scope,
+                    include_patterns=[],
+                    exclude_patterns=["*"],
+                    disable_upload=True,
+                )
+            )
+        elif includes:
             parsed.append(
                 AutoUploadRule(
                     repo_selector=selector.lower(),
@@ -320,6 +336,10 @@ def match_auto_upload_assets(
         and (r.scope or default_scope) in ("both", kind)
     ]
     if not applicable:
+        return [], [], False
+
+    # 针对具体仓库的禁用规则（如 Repo => !* / off）优先级高于全局规则
+    if any(r.disable_upload and r.repo_selector not in {"*", "all"} for r in applicable):
         return [], [], False
 
     max_bytes = max_file_size_mb * 1024 * 1024 if max_file_size_mb > 0 else 0

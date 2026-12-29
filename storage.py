@@ -9,6 +9,7 @@ from typing import Any
 
 STATE_FILENAME = "github_monitor_state.json"
 DYNAMIC_RULES_FILENAME = "auto_upload_rules.json"
+DYNAMIC_REPOS_FILENAME = "dynamic_repos.json"
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -59,3 +60,27 @@ def load_dynamic_rules(data_dir: Path, logger: Any) -> dict[str, str]:
 def save_dynamic_rules(data_dir: Path, rules: dict[str, str]) -> None:
     """持久化通过 /gh rule 绑定的快捷自动上传规则。"""
     _atomic_write_json(Path(data_dir) / DYNAMIC_RULES_FILENAME, rules)
+
+
+def load_dynamic_repos(data_dir: Path, logger: Any) -> tuple[list[str], list[str]]:
+    """读取通过 /gh add 与 /gh del 管理的动态监控仓库列表 (added, removed)。"""
+    path = Path(data_dir) / DYNAMIC_REPOS_FILENAME
+    if not path.exists():
+        return [], []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            added = [str(x).strip() for x in (raw.get("added") or []) if str(x).strip()]
+            removed = [str(x).strip() for x in (raw.get("removed") or []) if str(x).strip()]
+            return added, removed
+    except Exception as exc:
+        logger.warning("读取动态仓库列表失败: %s", exc)
+    return [], []
+
+
+def save_dynamic_repos(data_dir: Path, added: list[str], removed: list[str]) -> None:
+    """持久化通过 /gh add 与 /gh del 管理的动态监控仓库列表。"""
+    _atomic_write_json(
+        Path(data_dir) / DYNAMIC_REPOS_FILENAME,
+        {"added": added, "removed": removed},
+    )

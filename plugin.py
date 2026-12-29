@@ -1,4 +1,4 @@
-"""MaiBot GitHub Release & Commit 监控插件入口 (v1.9.0)。
+"""MaiBot GitHub Release & Commit 监控插件入口 (v1.10.0)。
 
 负责插件生命周期管理、后台轮询调度、更新检测协调，以及保留 @Command 薄入口以兼容宿主扫描。
 """
@@ -42,8 +42,10 @@ try:
         parse_repo_spec,
     )
     from .storage import (
+        load_dynamic_repos,
         load_dynamic_rules,
         load_state,
+        save_dynamic_repos,
         save_dynamic_rules,
         save_state,
     )
@@ -79,8 +81,10 @@ except ImportError:  # pragma: no cover
         parse_repo_spec,
     )
     from storage import (
+        load_dynamic_repos,
         load_dynamic_rules,
         load_state,
+        save_dynamic_repos,
         save_dynamic_rules,
         save_state,
     )
@@ -121,6 +125,8 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         self._monitor_task: asyncio.Task[None] | None = None
         self._state: dict[str, dict[str, str]] = {}
         self._dynamic_rules: dict[str, str] = {}
+        self._dynamic_repos_added: list[str] = []
+        self._dynamic_repos_removed: list[str] = []
         self._check_lock = asyncio.Lock()
         self._uploader = SnowLumaUploader(self)
         self._commands = GitHubCommandHandler(self)
@@ -134,13 +140,16 @@ class GitHubMonitorPlugin(MaiBotPlugin):
     async def on_load(self) -> None:
         self._state = load_state(self.ctx.paths.data_dir, self.ctx.logger)
         self._dynamic_rules = load_dynamic_rules(self.ctx.paths.data_dir, self.ctx.logger)
+        self._dynamic_repos_added, self._dynamic_repos_removed = load_dynamic_repos(
+            self.ctx.paths.data_dir, self.ctx.logger
+        )
         if self.config.plugin.enabled:
             self._start_monitor_task(initial_delay=5)
         self.ctx.logger.info(
             "GitHub 监控插件 v%s 已加载: enabled=%s, repos=%d, auto_upload=%s, rules=%d",
             PLUGIN_VERSION,
             self.config.plugin.enabled,
-            len(self.config.github.repos),
+            len(self._configured_repos()),
             self.config.upload.auto_upload_enabled,
             len(self._all_auto_upload_rules()),
         )
@@ -186,8 +195,34 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         except (TypeError, ValueError):
             return 5
 
+    @staticmethod
+    def _normalize_spec_display(raw: str) -> str:
+        text = raw.strip()
+        if not text:
+            return ""
+        try:
+            repo, branch = parse_repo_spec(text)
+            return f"{repo}@{branch}" if branch else repo
+        except ValueError:
+            return text
+
     def _configured_repos(self) -> list[str]:
-        return [r.strip() for r in self.config.github.repos if r.strip()]
+        removed_keys = {self._normalize_spec_display(r).lower() for r in self._dynamic_repos_removed if r.strip()}
+        merged: list[str] = []
+        seen: set[str] = set()
+        for raw in [*self.config.github.repos, *self._dynamic_repos_added]:
+            norm = self._normalize_spec_display(raw)
+            if not norm:
+                continue
+            key = norm.lower()
+            if key in removed_keys or key in seen:
+                continue
+            seen.add(key)
+            merged.append(norm)
+        return merged
+
+    def _save_dynamic_repos(self) -> None:
+        save_dynamic_repos(self.ctx.paths.data_dir, self._dynamic_repos_added, self._dynamic_repos_removed)
 
     def _all_auto_upload_rules(self) -> list[str]:
         rules = [r.strip() for r in self.config.upload.auto_upload_rules if r.strip()]
@@ -253,6 +288,24 @@ class GitHubMonitorPlugin(MaiBotPlugin):
     )
     async def handle_upload_rule(self, **kwargs: Any) -> tuple[bool, str, int]:
         return await self._commands.handle_upload_rule(kwargs)
+
+    @Command(
+        "github_add_repo",
+        description="添加监控仓库并可选绑定自动上传规则（用法：/gh add [pre|release] <仓库|链接> [规则...]）",
+        pattern=r"^/(?:gh\s+(?:add|添加)|ghadd)(?:\s+(.+))?$",
+        aliases=["/ghadd"],
+    )
+    async def handle_add_repo(self, **kwargs: Any) -> tuple[bool, str, int]:
+        return await self._commands.handle_add_repo(kwargs)
+
+    @Command(
+        "github_del_repo",
+        description="移除监控仓库并联动清理其快捷上传规则（用法：/gh del <编号|关键词|仓库>）",
+        pattern=r"^/(?:gh\s+(?:del|rm|remove|delete|删除)|ghdel)(?:\s+(.+))?$",
+        aliases=["/ghdel"],
+    )
+    async def handle_del_repo(self, **kwargs: Any) -> tuple[bool, str, int]:
+        return await self._commands.handle_del_repo(kwargs)
 
     @Command(
         "github_monitor_list",
