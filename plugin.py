@@ -1,4 +1,4 @@
-"""MaiBot GitHub Release & Commit 监控插件入口 (v1.10.1)。
+"""MaiBot GitHub Release & Commit 监控插件入口 (v1.11.0)。
 
 负责插件生命周期管理、后台轮询调度、更新检测协调，以及保留 @Command 薄入口以兼容宿主扫描。
 """
@@ -21,6 +21,7 @@ try:
         NotifySection,
         PLUGIN_VERSION,
         PluginSection,
+        SummarySection,
         UploadSection,
         _coerce_str_list,
     )
@@ -49,6 +50,7 @@ try:
         save_dynamic_rules,
         save_state,
     )
+    from .summarizer import UpdateSummarizer
     from .uploader import SnowLumaUploader
 except ImportError:  # pragma: no cover
     from assets import ReleaseAsset
@@ -60,6 +62,7 @@ except ImportError:  # pragma: no cover
         NotifySection,
         PLUGIN_VERSION,
         PluginSection,
+        SummarySection,
         UploadSection,
         _coerce_str_list,
     )
@@ -88,6 +91,7 @@ except ImportError:  # pragma: no cover
         save_dynamic_rules,
         save_state,
     )
+    from summarizer import UpdateSummarizer
     from uploader import SnowLumaUploader
 
 __all__ = [
@@ -98,6 +102,7 @@ __all__ = [
     "NotifySection",
     "UploadSection",
     "CommandSection",
+    "SummarySection",
     "GitHubMonitorConfig",
     "ReleaseInfo",
     "CommitInfo",
@@ -129,6 +134,7 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         self._dynamic_repos_removed: list[str] = []
         self._check_lock = asyncio.Lock()
         self._uploader = SnowLumaUploader(self)
+        self._summarizer = UpdateSummarizer(self)
         self._commands = GitHubCommandHandler(self)
         self._last_poll_at: float | None = None
         self._last_poll_duration_ms: int | None = None
@@ -388,6 +394,15 @@ class GitHubMonitorPlugin(MaiBotPlugin):
     async def handle_latest_prerelease(self, **kwargs: Any) -> tuple[bool, str, int]:
         return await self._commands.handle_release_query(kwargs, only_prerelease=True)
 
+    @Command(
+        "github_summarize_update",
+        description="调用机器人人设对指定仓库最新 Release/Pre-release/Commit 进行一句简短锐评（用法：/gh sum [pre|commit] <仓库>）",
+        pattern=r"^/(?:gh\s+(?:sum|summary|锐评|总结)|ghsum)(?:\s+(.+))?$",
+        aliases=["/ghsum"],
+    )
+    async def handle_summarize(self, **kwargs: Any) -> tuple[bool, str, int]:
+        return await self._commands.handle_summarize(kwargs)
+
     # -- 定时调度与核心检测 ---------------------------------------------------
 
     def _start_monitor_task(self, *, initial_delay: int = 5) -> None:
@@ -437,6 +452,49 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         delay = self._get_send_interval()
         if delay > 0:
             await asyncio.sleep(delay)
+
+    async def _broadcast_release_summary(
+        self,
+        release: ReleaseInfo,
+        *,
+        prev_body_hash: str = "",
+        since_iso: str = "",
+    ) -> None:
+        if not self.config.summary.summarize_releases:
+            return
+        targets = await self._uploader.resolve_target_stream_ids()
+        if not targets:
+            return
+        summary_text, _ = await self._summarizer.summarize_release(
+            release,
+            stream_id=targets[0],
+            prev_body_hash=prev_body_hash,
+            since_iso=since_iso,
+        )
+        if summary_text:
+            await self._sleep_send_interval()
+            await self._uploader.broadcast_text(summary_text)
+
+    async def _broadcast_commits_summary(
+        self,
+        repo: str,
+        branch: str,
+        commits: list[CommitInfo],
+    ) -> None:
+        if not self.config.summary.summarize_commits or not commits:
+            return
+        targets = await self._uploader.resolve_target_stream_ids()
+        if not targets:
+            return
+        summary_text, _ = await self._summarizer.summarize_commits(
+            repo,
+            branch,
+            commits,
+            stream_id=targets[0],
+        )
+        if summary_text:
+            await self._sleep_send_interval()
+            await self._uploader.broadcast_text(summary_text)
 
     async def check_all_repos(
         self,
@@ -500,33 +558,53 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                         # 先查 Release / Pre-release，再查 Commit，避免“先 304 后发版”造成的跨轮倒序
                         if self.config.github.monitor_prereleases and not rate_limited.is_set():
                             snap = dict(self._state.get(repo, {}))
+                            prev_body_hash = snap.get("prerelease_body_hash", "")
+                            prev_activity = snap.get("prerelease_activity_at", "")
                             changed, pre = await self._detect_repo_release(repo, snap, only_prerelease=True)
                             if changed:
                                 delta = {
                                     k: snap[k]
-                                    for k in ("prerelease_tag", "prerelease_fp", "prerelease_etag")
+                                    for k in (
+                                        "prerelease_tag",
+                                        "prerelease_fp",
+                                        "prerelease_etag",
+                                        "prerelease_body_hash",
+                                        "prerelease_activity_at",
+                                    )
                                     if k in snap
                                 }
                                 if pre is not None:
                                     has_new_release = True
                                     ts = parse_iso_timestamp(pre.latest_activity_iso())
-                                    local_events.append((ts, 1, repo, "prerelease", pre, repo, delta))
+                                    local_events.append(
+                                        (ts, 1, repo, "prerelease", (pre, prev_body_hash, prev_activity), repo, delta)
+                                    )
                                 else:
                                     local_silent.append((repo, delta))
 
                         if self.config.github.monitor_releases and not rate_limited.is_set():
                             snap = dict(self._state.get(repo, {}))
+                            prev_body_hash = snap.get("release_body_hash", "")
+                            prev_activity = snap.get("release_activity_at", "")
                             changed, rel = await self._detect_repo_release(repo, snap, only_prerelease=False)
                             if changed:
                                 delta = {
                                     k: snap[k]
-                                    for k in ("release_tag", "release_fp", "release_etag")
+                                    for k in (
+                                        "release_tag",
+                                        "release_fp",
+                                        "release_etag",
+                                        "release_body_hash",
+                                        "release_activity_at",
+                                    )
                                     if k in snap
                                 }
                                 if rel is not None:
                                     has_new_release = True
                                     ts = parse_iso_timestamp(rel.latest_activity_iso())
-                                    local_events.append((ts, 2, repo, "release", rel, repo, delta))
+                                    local_events.append(
+                                        (ts, 2, repo, "release", (rel, prev_body_hash, prev_activity), repo, delta)
+                                    )
                                 else:
                                     local_silent.append((repo, delta))
 
@@ -611,9 +689,10 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                     repo, branch, new_commits = payload
                     await self._uploader.broadcast_text(format_commits_message(repo, branch, new_commits))
                     self._commit_state_updates(state_key, delta)
+                    await self._broadcast_commits_summary(repo, branch, new_commits)
                     pushed_commits.extend(new_commits)
                 elif kind == "prerelease":
-                    pre = payload
+                    pre, prev_body_hash, prev_activity = payload
                     await self._uploader.broadcast_text(
                         format_release_message(
                             pre,
@@ -623,9 +702,12 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                     )
                     self._commit_state_updates(state_key, delta)
                     await self._uploader.auto_upload_release_assets(pre)
+                    await self._broadcast_release_summary(
+                        pre, prev_body_hash=prev_body_hash, since_iso=prev_activity
+                    )
                     pushed_prereleases.append(pre)
                 elif kind == "release":
-                    rel = payload
+                    rel, prev_body_hash, prev_activity = payload
                     await self._uploader.broadcast_text(
                         format_release_message(
                             rel,
@@ -635,6 +717,9 @@ class GitHubMonitorPlugin(MaiBotPlugin):
                     )
                     self._commit_state_updates(state_key, delta)
                     await self._uploader.auto_upload_release_assets(rel)
+                    await self._broadcast_release_summary(
+                        rel, prev_body_hash=prev_body_hash, since_iso=prev_activity
+                    )
                     pushed_releases.append(rel)
 
             self._last_poll_at = time.time()
@@ -662,6 +747,8 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         tag_key = "prerelease_tag" if only_prerelease else "release_tag"
         fp_key = "prerelease_fp" if only_prerelease else "release_fp"
         etag_key = "prerelease_etag" if only_prerelease else "release_etag"
+        body_hash_key = "prerelease_body_hash" if only_prerelease else "release_body_hash"
+        activity_key = "prerelease_activity_at" if only_prerelease else "release_activity_at"
         kind = "Pre-release" if only_prerelease else "Release"
 
         prev_fp = entry.get(fp_key) or None
@@ -690,6 +777,8 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         if prev_fp is None and prev_tag == release.tag_name:
             entry[fp_key] = current_fp
             entry[etag_key] = new_etag or ""
+            entry[body_hash_key] = release.body_hash()
+            entry[activity_key] = release.latest_activity_iso()
             self.ctx.logger.info("静默迁移 %s %s 基线指纹: %s", repo, kind, current_fp)
             return True, None
 
@@ -698,6 +787,8 @@ class GitHubMonitorPlugin(MaiBotPlugin):
         entry[tag_key] = release.tag_name
         entry[fp_key] = current_fp
         entry[etag_key] = new_etag or ""
+        entry[body_hash_key] = release.body_hash()
+        entry[activity_key] = release.latest_activity_iso()
 
         if is_first_seen and not self.config.github.notify_on_first_run:
             self.ctx.logger.info("初始化记录 %s 当前 %s: %s", repo, kind, release.tag_name)

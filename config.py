@@ -8,7 +8,7 @@ from typing import Any, Literal
 import pydantic
 from maibot_sdk import Field, PluginConfigBase
 
-PLUGIN_VERSION = "1.10.1"
+PLUGIN_VERSION = "1.11.0"
 
 
 def _coerce_str_list(value: Any) -> Any:
@@ -259,6 +259,44 @@ class CommandSection(PluginConfigBase):
         return _coerce_str_list(v)
 
 
+class SummarySection(PluginConfigBase):
+    """AI 人设更新锐评设置。"""
+
+    __ui_label__ = "AI 更新总结设置"
+    __ui_order__ = 6
+
+    summarize_releases: bool = Field(
+        default=True,
+        description="推送新 Release / Pre-release（及上传群文件）后，由机器人按自身人设发送一句简短更新总结",
+        json_schema_extra={"label": "为 Release 生成总结"},
+    )
+    summarize_commits: bool = Field(
+        default=False,
+        description="推送新 Commit 后，由机器人按自身人设发送一句简短更新总结",
+        json_schema_extra={"label": "为 Commit 生成总结"},
+    )
+    prompt_instruction: str = Field(
+        default=(
+            "用你平时的说话风格和人设，用 1～2 句话简短锐评这次更新的核心变化或重点功能。"
+            "严格控制在 80 字以内，不要长篇大论，不要分点罗列，不要使用 Markdown 格式，不要重复版本号和网址。"
+        ),
+        description="用于约束机器人锐评风格与字数的指令（留空使用内置默认指令）",
+        json_schema_extra={"label": "锐评风格指令"},
+    )
+    model_name: str = Field(
+        default="",
+        description="可选：指定用于生成总结的模型名称（留空沿用 MaiBot 默认模型配置）",
+        json_schema_extra={"label": "指定模型（可选）"},
+    )
+    timeout_seconds: int = Field(
+        default=45,
+        ge=10,
+        le=180,
+        description="调用 AI 生成总结的超时时间（秒）",
+        json_schema_extra={"label": "总结超时（秒）"},
+    )
+
+
 class GitHubMonitorConfig(PluginConfigBase):
     """插件完整配置。"""
 
@@ -267,3 +305,4 @@ class GitHubMonitorConfig(PluginConfigBase):
     notify: NotifySection = Field(default_factory=NotifySection)
     upload: UploadSection = Field(default_factory=UploadSection)
     command: CommandSection = Field(default_factory=CommandSection)
+    summary: SummarySection = Field(default_factory=SummarySection)

@@ -8,6 +8,7 @@
 - **滚动标签识别**：对 `nightly` 等通用标签基于标题、发布时间与附件变化计算指纹，避免漏推或重复推送。
 - **时序与发送间隔**：同一轮询周期并发采集更新，按实际时间与同仓库因果顺序（Commit → Pre-release → Release）排序并按配置间隔发送，逐条落盘状态避免中断重推。
 - **群文件附件上传**：支持手动下载与按通配符规则自动上传，自动补全版本号或短 Commit 后缀，支持群文件夹名称解析、多群单次下载复用与 RPC 超时后群文件核查。
+- **AI 人设更新锐评**：推送 Release / Pre-release（或开启 Commit 开关）后，优先调用 `maisaka.reply.generate`（自动降级 `llm.generate`）结合仓库简介与角色卡发送一句简短更新总结；`nightly` 固定正文自动读取增量 Commit。
 - **权限控制**：所有指令均受用户 QQ 白名单保护。
 
 ## 安装与更新
@@ -28,6 +29,7 @@
 - `/gh release [编号|关键词|owner/repo]`：查询最新正式版 Release
 - `/gh pre [编号|关键词|owner/repo]`：查询最新 Pre-release
 - `/gh commit [编号|关键词|owner/repo[@branch]] [条数]`：查询最新 Commit
+- `/gh sum [pre|release|commit] <编号|关键词|owner/repo> [条数]`（别名 `/gh summary`、`/gh 锐评`、`/gh 总结`）：手动调用机器人人设锐评最新更新
 - `/gh check [编号|关键词|owner/repo]`：手动立即检查更新
 
 ### 附件与群文件
@@ -51,6 +53,7 @@
 - **上传提示开关（`upload.notify_uploading`）**：默认关闭（`false`）。上传成功默认静默，开启后会在上传前发送「正在上传群文件」提示；上传失败始终告警。
 - **群文件目标文件夹（`upload.group_folder`）**：支持直接填文件夹名称（如 `自动上传_未归类`）或文件夹 ID，留空传至根目录。配置了多个目标群时，各群均需存在同名目录（可用 `/gh doctor` 逐群核查）。
 - **单文件体积上限（`upload.max_file_size_mb`）**：默认 `100` MB，填 `0` 表示不限制体积。
+- **AI 更新总结（`summary` 分组）**：支持分别开关 `summarize_releases`（默认开启）与 `summarize_commits`（默认关闭），并可自定义 `prompt_instruction`（锐评风格指令）与 `model_name`（留空沿用 MaiBot 默认模型）。
 
 ## 自动上传筛选规则示例
 

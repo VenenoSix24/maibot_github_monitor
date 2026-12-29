@@ -191,6 +191,7 @@ def format_help_message() -> str:
             "• /gh release [编号|词] — 查最新正式版",
             "• /gh pre [编号|词] — 查最新 Pre-release",
             "• /gh commit [编号|词] [条数] — 查最新提交",
+            "• /gh sum [pre|commit] <仓库> — AI 锐评最新更新",
             "• /gh check [编号|词] — 手动检查更新",
             "",
             "【附件与群文件】",

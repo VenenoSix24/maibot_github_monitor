@@ -391,10 +391,14 @@ class GitHubCommandHandler:
             tag_key = "prerelease_tag" if only_pre else "release_tag"
             fp_key = "prerelease_fp" if only_pre else "release_fp"
             etag_key = "prerelease_etag" if only_pre else "release_etag"
+            body_hash_key = "prerelease_body_hash" if only_pre else "release_body_hash"
+            activity_key = "prerelease_activity_at" if only_pre else "release_activity_at"
             if newly_added and not state_entry.get(fp_key):
                 state_entry[tag_key] = rel.tag_name
                 state_entry[fp_key] = rel.fingerprint()
                 state_entry[etag_key] = new_etag or ""
+                state_entry[body_hash_key] = rel.body_hash()
+                state_entry[activity_key] = rel.latest_activity_iso()
                 state_changed = True
 
             matched, _, _ = match_auto_upload_assets(
@@ -565,6 +569,9 @@ class GitHubCommandHandler:
             f"Token：{'已配置' if cfg.github.token.strip() else '未配置（匿名 60 次/小时）'}",
             f"指令白名单：{'仅白名单用户（' + str(wl_users) + ' 人）' if cfg.command.enable_whitelist else '未开启'}",
             f"自动传群文件：{'已开启（' + str(len(plugin._all_auto_upload_rules())) + ' 条规则）' if cfg.upload.auto_upload_enabled else '未开启'} | 传输：{cfg.upload.transfer_mode} | 上限：{size_label}",
+            f"AI 更新总结：Release {'开启' if cfg.summary.summarize_releases else '关闭'} | Commit {'开启' if cfg.summary.summarize_commits else '关闭'}"
+            + (f" | 最近通道：{plugin._summarizer.last_channel}" if plugin._summarizer.last_channel else "")
+            + (f" | ⚠️ 最近失败：{plugin._summarizer.last_error}" if plugin._summarizer.last_error and not plugin._summarizer.last_channel else ""),
             f"推送目标：{len(resolved_targets)} 个可用" if resolved_targets else "推送目标：⚠️ 未配置或解析失败",
             f"GitHub API：{api_status}",
         ]
@@ -897,3 +904,92 @@ class GitHubCommandHandler:
                 await self._plugin.ctx.send.text(text, stream_id)
 
         return True, "ok", 2
+
+    async def handle_summarize(self, kwargs: dict[str, Any]) -> tuple[bool, str, int]:
+        """手动触发 AI 锐评最新 Release / Pre-release / Commit（兼做链路实测指令）。"""
+        ok, stream_id, _, raw_text = await self.guard_command(kwargs)
+        if not ok:
+            return False, "unauthorized", 2
+
+        arg = re.sub(r"^/(?:gh\s+(?:sum|summary|锐评|总结)|ghsum)\s*", "", raw_text, flags=re.IGNORECASE).strip()
+        parts = arg.split()
+        if not parts:
+            return await self._reply(
+                stream_id,
+                "用法：/gh sum [pre|release|commit] <仓库编号|关键词|owner/repo> [commit条数]\n"
+                "例如：/gh sum 1、/gh sum pre LiveContainer、/gh sum commit 1 5",
+            )
+
+        mode = "release"
+        first = parts[0].lower()
+        if first in {"pre", "prerelease", "pre-release"}:
+            mode = "prerelease"
+            parts = parts[1:]
+        elif first in {"release", "rel"}:
+            mode = "release"
+            parts = parts[1:]
+        elif first in {"commit", "commits"}:
+            mode = "commit"
+            parts = parts[1:]
+
+        if not parts:
+            return await self._reply(stream_id, "请指定要锐评的仓库编号、关键词或完整名称。")
+
+        specs, err = self.resolve_target_specs(parts[0])
+        if err:
+            return await self._reply(stream_id, err)
+
+        repo, branch = parse_repo_spec(specs[0])
+        cfg = self._plugin.config
+
+        if mode == "commit":
+            limit = self._plugin._get_commit_limit()
+            if len(parts) >= 2 and parts[1].isdigit():
+                limit = max(1, min(20, int(parts[1])))
+            try:
+                commits, _, _ = await asyncio.to_thread(
+                    fetch_recent_commits_sync,
+                    repo,
+                    branch=branch,
+                    per_page=limit,
+                    token=cfg.github.token,
+                    timeout=cfg.github.request_timeout_seconds,
+                )
+            except Exception as exc:
+                return await self._reply(stream_id, f"获取 {specs[0]} 最新 Commit 失败：{exc}")
+            if not commits:
+                return await self._reply(stream_id, f"仓库 {specs[0]} 暂无可总结的 Commit。")
+
+            summary_text, sum_err = await self._plugin._summarizer.summarize_commits(
+                repo,
+                branch,
+                commits[:limit],
+                stream_id=stream_id,
+            )
+            if not summary_text:
+                return await self._reply(stream_id, f"生成 Commit 锐评失败：{sum_err}")
+            return await self._reply(stream_id, summary_text)
+
+        only_pre = mode == "prerelease"
+        label = "Pre-release" if only_pre else "正式版 Release"
+        try:
+            release, _, _ = await asyncio.to_thread(
+                fetch_latest_release_sync,
+                repo,
+                token=cfg.github.token,
+                only_prerelease=only_pre,
+                timeout=cfg.github.request_timeout_seconds,
+            )
+        except Exception as exc:
+            return await self._reply(stream_id, f"获取 {repo} 最新 {label} 失败：{exc}")
+
+        if release is None:
+            return await self._reply(stream_id, f"仓库 {repo} 暂无 {label}。")
+
+        summary_text, sum_err = await self._plugin._summarizer.summarize_release(
+            release,
+            stream_id=stream_id,
+        )
+        if not summary_text:
+            return await self._reply(stream_id, f"生成 {label} 锐评失败：{sum_err}")
+        return await self._reply(stream_id, summary_text)

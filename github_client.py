@@ -84,6 +84,13 @@ class ReleaseInfo:
                 best_iso = asset.updated_at
         return best_iso
 
+    def body_hash(self) -> str:
+        """返回 Release 正文短哈希，用于识别滚动标签正文是否保持固定模板未变。"""
+        normalized = (self.body or "").strip()
+        if not normalized:
+            return ""
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+
 
 @dataclass(slots=True)
 class CommitInfo:
@@ -98,6 +105,7 @@ class CommitInfo:
     date: str
     html_url: str
     committed_date: str = ""
+    full_message: str = ""
 
 
 GITHUB_URL_RE = re.compile(
@@ -338,11 +346,37 @@ def fetch_latest_release_sync(
     return parse_release_item(repo, item), new_etag, False
 
 
+def fetch_repo_overview_sync(
+    repo: str,
+    *,
+    token: str = "",
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """获取仓库简介、主题标签与默认分支，用于 AI 理解仓库用途。"""
+    payload, _, _ = github_get_json(
+        f"{GITHUB_API_BASE}/repos/{repo}",
+        repo_label=repo,
+        token=token,
+        timeout=timeout,
+        allow_404=True,
+    )
+    if not isinstance(payload, dict):
+        return {}
+    topics = payload.get("topics") if isinstance(payload.get("topics"), list) else []
+    return {
+        "description": str(payload.get("description") or "").strip(),
+        "topics": [str(t).strip() for t in topics if str(t).strip()],
+        "language": str(payload.get("language") or "").strip(),
+        "default_branch": str(payload.get("default_branch") or "").strip(),
+    }
+
+
 def fetch_recent_commits_sync(
     repo: str,
     *,
     branch: str = "",
     per_page: int = 10,
+    since: str = "",
     token: str = "",
     etag: str | None = None,
     timeout: int = 15,
@@ -351,6 +385,8 @@ def fetch_recent_commits_sync(
     query: dict[str, str] = {"per_page": str(max(1, min(per_page, 30)))}
     if branch:
         query["sha"] = branch
+    if since.strip():
+        query["since"] = since.strip()
     endpoint = f"{GITHUB_API_BASE}/repos/{repo}/commits?{urllib.parse.urlencode(query)}"
     label = f"{repo}@{branch}" if branch else repo
     payload, new_etag, not_modified = github_get_json(
@@ -384,6 +420,7 @@ def fetch_recent_commits_sync(
                 author=author_name,
                 date=commit_date,
                 committed_date=committer_date or commit_date,
+                full_message=raw_msg,
                 html_url=str(entry.get("html_url") or f"https://github.com/{repo}/commit/{sha}"),
             )
         )
