@@ -1,4 +1,4 @@
-"""MaiBot GitHub Release & Commit 监控插件入口 (v1.10.0)。
+"""MaiBot GitHub Release & Commit 监控插件入口 (v1.10.1)。
 
 负责插件生命周期管理、后台轮询调度、更新检测协调，以及保留 @Command 薄入口以兼容宿主扫描。
 """
